@@ -8,15 +8,16 @@ import {
   BRIDGE_HOST,
   BRIDGE_NAME,
   BRIDGE_VERSION,
-  BRIDGE_TOKEN,
   prepareBridgeRepository
 } from "../src/bridge.mjs";
+
+const token = "a".repeat(64);
 
 test("manager bridge installs, reinstalls, configures, and uninstalls by manifest name", async () => {
   const root = await mkdtemp(resolve(tmpdir(), "discord-plugin-manager-bridge-test-"));
   const originalFetch = globalThis.fetch;
   try {
-    await prepareBridgeRepository(root);
+    await prepareBridgeRepository(root, token);
     const source = await readFile(resolve(root, "dist", "index.js"), "utf8");
     const manifest = JSON.parse(await readFile(resolve(root, "dist", "manifest.json"), "utf8"));
     assert.equal(manifest.name, BRIDGE_NAME);
@@ -46,6 +47,9 @@ test("manager bridge installs, reinstalls, configures, and uninstalls by manifes
       metro: {
         common: {
           ReactNative: {
+            Alert: {
+              alert(_title, _message, buttons) { buttons[1].onPress(); }
+            },
             Linking: {
               addEventListener(_event, listener) {
                 urlListener = listener;
@@ -94,7 +98,7 @@ test("manager bridge installs, reinstalls, configures, and uninstalls by manifes
     async function request(action, options = {}) {
       const requestId = `request-${sequence += 1}`;
       const link = new URL(`discord-plugin-installer://${BRIDGE_HOST}`);
-      link.searchParams.set("token", BRIDGE_TOKEN);
+      link.searchParams.set("token", token);
       link.searchParams.set("request", requestId);
       link.searchParams.set("action", action);
       link.searchParams.set("callback", "https://callback.example/result");

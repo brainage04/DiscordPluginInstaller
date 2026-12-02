@@ -9,12 +9,16 @@ import {
   BRIDGE_HOST,
   BRIDGE_NAME,
   BRIDGE_SCHEME,
-  BRIDGE_TOKEN,
   BRIDGE_VERSION,
   prepareBridgeRepository
 } from "./bridge.mjs";
 import { AndroidController } from "./android.mjs";
 import { run } from "./process.mjs";
+import { getBridgeToken } from "./settings.mjs";
+
+const CONFIRM_INSTALL_TIMEOUT_MS = 120_000;
+const BRIDGE_STATUS_TIMEOUT_MS = 5_000;
+const BRIDGE_OPERATION_TIMEOUT_MS = 15_000;
 
 const CONTENT_TYPES = {
   ".json": "application/json; charset=utf-8",
@@ -145,18 +149,18 @@ async function requestThroughBridge(controller, pluginServer, options) {
   return result;
 }
 
-async function requireManagerBridge(controller, pluginServer, source) {
+async function requireManagerBridge(controller, pluginServer, source, token) {
   let status;
   try {
     status = await requestThroughBridge(controller, pluginServer, {
       host: BRIDGE_HOST,
-      token: BRIDGE_TOKEN,
+      token,
       action: "status",
-      timeout: 5_000
+      timeout: BRIDGE_STATUS_TIMEOUT_MS
     });
   } catch (error) {
     throw new Error(
-      `${BRIDGE_NAME} is not installed. Programmatic Revenge lifecycle operations require the manager bridge.`,
+      `${BRIDGE_NAME} is unavailable. Install the bridge served by this installer manually in Revenge, then retry.`,
       { cause: error }
     );
   }
@@ -164,11 +168,11 @@ async function requireManagerBridge(controller, pluginServer, source) {
 
   const refresh = await requestThroughBridge(controller, pluginServer, {
     host: BRIDGE_HOST,
-    token: BRIDGE_TOKEN,
+    token,
     action: "reinstall",
     name: BRIDGE_NAME,
     source,
-    timeout: 10_000
+    timeout: CONFIRM_INSTALL_TIMEOUT_MS
   });
   if (!refresh.restartRequired) {
     throw new Error(`${BRIDGE_NAME} could not activate bridge version ${BRIDGE_VERSION}.`);
@@ -194,8 +198,9 @@ export async function manageRevengePlugins(operation, plugins, repositories, opt
   }
 
   const controller = new AndroidController(options.target);
+  const token = await getBridgeToken();
   const bridgeDirectory = await mkdtemp(join(tmpdir(), "discord-plugin-manager-bridge-"));
-  const bridgeRepository = await prepareBridgeRepository(bridgeDirectory);
+  const bridgeRepository = await prepareBridgeRepository(bridgeDirectory, token);
   const includesPluginSources = operation !== "uninstall";
   const publishedSources = options.publishedSources ?? new Map();
   const servedPlugins = [
@@ -211,7 +216,7 @@ export async function manageRevengePlugins(operation, plugins, repositories, opt
     const bridgeSource = pluginServer.urls.get(BRIDGE_NAME);
     await verifyPhoneCanReach(options.target, bridgeSource);
     await controller.waitUntilReady({ wait: options.waitForRevenge });
-    await requireManagerBridge(controller, pluginServer, bridgeSource);
+    await requireManagerBridge(controller, pluginServer, bridgeSource, token);
 
     for (const plugin of plugins) {
       // Revenge keys plugins by source URL, so an earlier name has to be removed by name.
@@ -219,10 +224,10 @@ export async function manageRevengePlugins(operation, plugins, repositories, opt
       for (const name of formerNames) {
         const result = await requestThroughBridge(controller, pluginServer, {
           host: BRIDGE_HOST,
-          token: BRIDGE_TOKEN,
+          token,
           action: "uninstall",
           name,
-          timeout: 15_000
+          timeout: BRIDGE_OPERATION_TIMEOUT_MS
         });
         if (result.uninstalled?.length) {
           console.log(`Uninstalled ${name} (renamed to ${plugin.name}) through the Revenge manager bridge`);
@@ -231,11 +236,11 @@ export async function manageRevengePlugins(operation, plugins, repositories, opt
 
       const result = await requestThroughBridge(controller, pluginServer, {
         host: BRIDGE_HOST,
-        token: BRIDGE_TOKEN,
+        token,
         action: operation,
         name: plugin.name,
         source: includesPluginSources ? sourceFor(plugin) : undefined,
-        timeout: 15_000,
+        timeout: operation === "uninstall" ? BRIDGE_OPERATION_TIMEOUT_MS : CONFIRM_INSTALL_TIMEOUT_MS,
       });
       if (operation === "uninstall") {
         console.log(`Uninstalled ${plugin.name} through the Revenge manager bridge`);
