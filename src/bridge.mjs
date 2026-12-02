@@ -1,17 +1,20 @@
 import { createHash } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
+import { getBridgeToken } from "./settings.mjs";
 
 export const BRIDGE_NAME = "DiscordPluginManagerBridge";
-export const BRIDGE_VERSION = 4;
-export const BRIDGE_TOKEN = "61dff13bd429adc9abbd0649e6fe6c911c5d6534986c477c7c14e98073ef15a0";
+export const BRIDGE_VERSION = 5;
 export const BRIDGE_SCHEME = "discord-plugin-installer:";
 export const BRIDGE_HOST = "manage";
 
-const BRIDGE_SOURCE = `(() => {
-  const TOKEN = ${JSON.stringify("61dff13bd429adc9abbd0649e6fe6c911c5d6534986c477c7c14e98073ef15a0")};
-  const HOST = ${JSON.stringify("manage")};
+function bridgeSource(token) {
+  return `(() => {
+  const TOKEN = ${JSON.stringify(token)};
+  const HOST = ${JSON.stringify(BRIDGE_HOST)};
   const VERSION = ${JSON.stringify(BRIDGE_VERSION)};
+  const MAX_HANDLED_REQUESTS = 256;
+  const PRUNED_REQUESTS = MAX_HANDLED_REQUESTS / 2;
   const STATE_KEY = "__discordPluginManagerBridgeState";
   const state = globalThis[STATE_KEY] || (globalThis[STATE_KEY] = {
     handled: Object.create(null),
@@ -126,10 +129,25 @@ const BRIDGE_SOURCE = `(() => {
     if (state.handled[requestId]) return false;
     state.handled[requestId] = true;
     const requestIds = Object.keys(state.handled);
-    if (requestIds.length > 256) {
-      requestIds.slice(0, 128).forEach(id => delete state.handled[id]);
+    if (requestIds.length > MAX_HANDLED_REQUESTS) {
+      requestIds.slice(0, PRUNED_REQUESTS).forEach(id => delete state.handled[id]);
     }
     return true;
+  }
+
+  function confirmInstall(action, name, source) {
+    return new Promise((resolve, reject) => {
+      const cancel = () => reject(new Error("Installation cancelled"));
+      vendetta.metro.common.ReactNative.Alert.alert(
+        action === "reinstall" ? "Reinstall plugin?" : "Install plugin?",
+        (name ? name + "\\n" : "") + source,
+        [
+          { text: "Cancel", style: "cancel", onPress: cancel },
+          { text: action === "reinstall" ? "Reinstall" : "Install", onPress: () => resolve() }
+        ],
+        { cancelable: true, onDismiss: cancel }
+      );
+    });
   }
 
   function handleUrl(input) {
@@ -163,8 +181,15 @@ const BRIDGE_SOURCE = `(() => {
       return;
     }
 
+    let formerNames = [];
     try {
       if (source) source = canonicalizeSource(source);
+      if (action === "install" || action === "reinstall") {
+        formerNames = JSON.parse(link.searchParams.get("formerNames") || "[]");
+        if (!Array.isArray(formerNames) || formerNames.some(name => typeof name !== "string")) {
+          throw new Error("Former plugin names must be a list of strings");
+        }
+      }
       if ((action === "install" || action === "reinstall") && !source) {
         throw new Error("Plugin source is required");
       }
@@ -177,21 +202,22 @@ const BRIDGE_SOURCE = `(() => {
       return;
     }
 
-    let operation;
-    try {
-      if (action === "install") operation = install(name, source);
-      else if (action === "reinstall") operation = reinstall(name, source);
-      else if (action === "uninstall") operation = uninstall(name, source);
-      else if (action === "set-enabled") {
-        operation = setEnabled(name, source, link.searchParams.get("enabled") === "true");
-      } else {
-        throw new Error("Unsupported action: " + action);
+    const confirmation = action === "install" || action === "reinstall"
+      ? confirmInstall(action, name, source)
+      : Promise.resolve();
+    confirmation.then(() => {
+      if (action === "install" || action === "reinstall") {
+        const removed = [];
+        return sequence(formerNames, former => uninstall(former, "").then(result => removed.push(...result.uninstalled)))
+          .then(() => action === "install" ? install(name, source) : reinstall(name, source))
+          .then(result => ({ ...result, removed: [...removed, ...result.removed] }));
       }
-    } catch (error) {
-      operation = Promise.reject(error);
-    }
-
-    Promise.resolve(operation)
+      if (action === "uninstall") return uninstall(name, source);
+      if (action === "set-enabled") {
+        return setEnabled(name, source, link.searchParams.get("enabled") === "true");
+      }
+      throw new Error("Unsupported action: " + action);
+    })
       .then(result => report(callback, { requestId, ok: true, action, ...result }))
       .catch(error => {
         const reason = error instanceof Error ? error.message : String(error);
@@ -215,12 +241,15 @@ const BRIDGE_SOURCE = `(() => {
     }
   };
 })()`;
+}
 
-export async function prepareBridgeRepository(directory) {
+export async function prepareBridgeRepository(directory, token) {
+  token ??= await getBridgeToken();
   const repository = resolve(directory);
   const dist = resolve(repository, "dist");
   await mkdir(dist, { recursive: true });
-  const hash = createHash("sha256").update(BRIDGE_SOURCE).digest("hex");
+  const source = bridgeSource(token);
+  const hash = createHash("sha256").update(source).digest("hex");
   const manifest = {
     name: BRIDGE_NAME,
     description: "Programmatically installs, reinstalls, and uninstalls Revenge plugins.",
@@ -230,7 +259,7 @@ export async function prepareBridgeRepository(directory) {
     hash
   };
   await Promise.all([
-    writeFile(resolve(dist, "index.js"), BRIDGE_SOURCE),
+    writeFile(resolve(dist, "index.js"), source),
     writeFile(resolve(dist, "manifest.json"), JSON.stringify(manifest))
   ]);
   return repository;
