@@ -1,9 +1,10 @@
-import { randomUUID } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { access, mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { createInterface } from "node:readline/promises";
 
 import {
   BRIDGE_HOST,
@@ -37,12 +38,18 @@ async function exists(path) {
 export async function createPluginServer(plugins, repositories, options = {}) {
   const routes = new Map();
   const bridgeWaiters = new Map();
+  const paths = new Map();
   for (const plugin of plugins) {
+    const capability = plugin.name === BRIDGE_NAME
+      ? createHmac("sha256", options.bridgeToken ?? await getBridgeToken()).update(BRIDGE_NAME).digest("hex")
+      : "";
+    const path = `/${encodeURIComponent(plugin.name)}/${capability ? capability + "/" : ""}`;
+    paths.set(plugin.name, path);
     const dist = resolve(repositories.get(plugin.name), "dist");
     for (const filename of ["manifest.json", "index.js"]) {
       const file = resolve(dist, filename);
       if (!await exists(file)) throw new Error(`Missing Revenge build output: ${file}`);
-      routes.set(`/${encodeURIComponent(plugin.name)}/${filename}`, file);
+      routes.set(`${path}${filename}`, file);
     }
   }
 
@@ -101,7 +108,7 @@ export async function createPluginServer(plugins, repositories, options = {}) {
     server,
     urls: new Map(plugins.map(plugin => [
       plugin.name,
-      `${publicBaseUrl}/${encodeURIComponent(plugin.name)}/`
+      `${publicBaseUrl}${paths.get(plugin.name)}`
     ])),
     callbackUrl(requestId) {
       return `${publicBaseUrl}/__discord-plugin-installer/${requestId}`;
@@ -143,26 +150,44 @@ async function requestThroughBridge(controller, pluginServer, options) {
   if (options.name) link.searchParams.set("name", options.name);
   if (options.source) link.searchParams.set("source", options.source);
   if (options.enabled !== undefined) link.searchParams.set("enabled", String(options.enabled));
+  if (options.formerNames?.length) link.searchParams.set("formerNames", JSON.stringify(options.formerNames));
   await controller.openUrl(link.toString());
   const result = await resultPromise;
   if (!result?.ok) throw new Error(result?.error || "Revenge plugin manager bridge rejected the request");
   return result;
 }
 
-async function requireManagerBridge(controller, pluginServer, source, token) {
-  let status;
+async function promptForBridge(source) {
+  if (!process.stdin.isTTY) {
+    throw new Error("Bridge pairing requires an interactive terminal. Retry this command in a terminal to pair Revenge.");
+  }
+  const terminal = createInterface({ input: process.stdin, output: process.stdout });
+  const cancelled = new AbortController();
+  terminal.once("close", () => cancelled.abort());
   try {
-    status = await requestThroughBridge(controller, pluginServer, {
-      host: BRIDGE_HOST,
-      token,
-      action: "status",
-      timeout: BRIDGE_STATUS_TIMEOUT_MS
-    });
-  } catch (error) {
-    throw new Error(
-      `${BRIDGE_NAME} is unavailable. Install the bridge served by this installer manually in Revenge, then retry.`,
-      { cause: error }
+    console.log(`Install or replace ${BRIDGE_NAME} in Revenge using this private URL:\n${source}`);
+    await terminal.question(
+      "Restart Revenge after replacing the bridge, then press Enter to retry (Ctrl+C to cancel): ",
+      { signal: cancelled.signal }
     );
+  } finally {
+    terminal.close();
+  }
+}
+
+export async function requireManagerBridge(controller, pluginServer, source, token, prompt = promptForBridge) {
+  let status;
+  while (!status) {
+    try {
+      status = await requestThroughBridge(controller, pluginServer, {
+        host: BRIDGE_HOST,
+        token,
+        action: "status",
+        timeout: BRIDGE_STATUS_TIMEOUT_MS
+      });
+    } catch {
+      await prompt(source);
+    }
   }
   if (status.bridgeVersion === BRIDGE_VERSION) return;
 
@@ -209,7 +234,7 @@ export async function manageRevengePlugins(operation, plugins, repositories, opt
   ];
   const servedRepositories = new Map(includesPluginSources ? repositories : []);
   servedRepositories.set(BRIDGE_NAME, bridgeRepository);
-  const pluginServer = await createPluginServer(servedPlugins, servedRepositories, options);
+  const pluginServer = await createPluginServer(servedPlugins, servedRepositories, { ...options, bridgeToken: token });
   const sourceFor = plugin => publishedSources.get(plugin.name) ?? pluginServer.urls.get(plugin.name);
 
   try {
@@ -219,18 +244,19 @@ export async function manageRevengePlugins(operation, plugins, repositories, opt
     await requireManagerBridge(controller, pluginServer, bridgeSource, token);
 
     for (const plugin of plugins) {
-      // Revenge keys plugins by source URL, so an earlier name has to be removed by name.
       const formerNames = (plugin.renamedFrom ?? []).map(former => former.name);
-      for (const name of formerNames) {
-        const result = await requestThroughBridge(controller, pluginServer, {
-          host: BRIDGE_HOST,
-          token,
-          action: "uninstall",
-          name,
-          timeout: BRIDGE_OPERATION_TIMEOUT_MS
-        });
-        if (result.uninstalled?.length) {
-          console.log(`Uninstalled ${name} (renamed to ${plugin.name}) through the Revenge manager bridge`);
+      if (operation === "uninstall") {
+        for (const name of formerNames) {
+          const result = await requestThroughBridge(controller, pluginServer, {
+            host: BRIDGE_HOST,
+            token,
+            action: "uninstall",
+            name,
+            timeout: BRIDGE_OPERATION_TIMEOUT_MS
+          });
+          if (result.uninstalled?.length) {
+            console.log(`Uninstalled ${name} (renamed to ${plugin.name}) through the Revenge manager bridge`);
+          }
         }
       }
 
@@ -240,6 +266,7 @@ export async function manageRevengePlugins(operation, plugins, repositories, opt
         action: operation,
         name: plugin.name,
         source: includesPluginSources ? sourceFor(plugin) : undefined,
+        formerNames: operation === "uninstall" ? undefined : formerNames,
         timeout: operation === "uninstall" ? BRIDGE_OPERATION_TIMEOUT_MS : CONFIRM_INSTALL_TIMEOUT_MS,
       });
       if (operation === "uninstall") {

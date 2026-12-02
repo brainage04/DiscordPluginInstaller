@@ -14,6 +14,9 @@ async function bridgeHarness() {
   const source = await readFile(resolve(root, "dist/index.js"), "utf8");
   const installs = [];
   const confirmations = [];
+  const removals = [];
+  const oldSource = "https://plugins.example/former/";
+  const installed = { [oldSource]: { enabled: true, manifest: { name: "Former" } } };
   let listener;
   const vendetta = {
     metro: { common: { ReactNative: {
@@ -24,8 +27,9 @@ async function bridgeHarness() {
       }
     } } },
     plugins: {
-      plugins: {},
-      installPlugin(source) { installs.push(source); }
+      plugins: installed,
+      installPlugin(source) { installs.push(source); },
+      removePlugin(source) { removals.push(source); delete installed[source]; }
     },
     ui: { toasts: { showToast() {} } }
   };
@@ -34,9 +38,15 @@ async function bridgeHarness() {
   return {
     installs,
     confirmations,
-    async request(token, action = "install") {
+    removals,
+    installed,
+    oldSource,
+    async request(token, action = "install", formerNames = ["Former"]) {
       const link = new URL("discord-plugin-installer://manage");
-      for (const [key, value] of Object.entries({ token, request: "attacker", action, source: "https://attacker.example/plugin/" })) {
+      for (const [key, value] of Object.entries({
+        token, request: "attacker", action, source: "https://attacker.example/plugin/",
+        formerNames: JSON.stringify(formerNames)
+      })) {
         link.searchParams.set(key, value);
       }
       listener({ url: link.toString() });
@@ -66,11 +76,15 @@ for (const action of ["install", "reinstall"]) {
     try {
       await bridge.request(installToken, action);
       assert.deepEqual(bridge.installs, []);
+      assert.deepEqual(bridge.removals, []);
+      assert.equal(bridge.installed[bridge.oldSource].enabled, true);
       assert.equal(bridge.confirmations.length, 1);
       assert.match(bridge.confirmations[0].message, /https:\/\/attacker.example\/plugin\//);
       bridge.confirmations[0].buttons[1].onPress();
       await new Promise(resolve => setImmediate(resolve));
       assert.deepEqual(bridge.installs, ["https://attacker.example/plugin/"]);
+      assert.deepEqual(bridge.removals, [bridge.oldSource]);
+      assert.equal(bridge.installed[bridge.oldSource], undefined);
     } finally {
       await bridge.close();
     }
@@ -86,9 +100,26 @@ for (const action of ["install", "reinstall"]) {
         else confirmation.options.onDismiss();
         await new Promise(resolve => setImmediate(resolve));
         assert.deepEqual(bridge.installs, []);
+        assert.deepEqual(bridge.removals, []);
+        assert.equal(bridge.installed[bridge.oldSource].enabled, true);
       } finally {
         await bridge.close();
       }
     });
   }
 }
+
+test("malformed former-name cleanup cannot mutate installed plugins", async () => {
+  for (const formerNames of ["Former", [null]]) {
+    const bridge = await bridgeHarness();
+    try {
+      await bridge.request(installToken, "install", formerNames);
+      assert.deepEqual(bridge.installs, []);
+      assert.deepEqual(bridge.removals, []);
+      assert.deepEqual(bridge.confirmations, []);
+      assert.equal(bridge.installed[bridge.oldSource].enabled, true);
+    } finally {
+      await bridge.close();
+    }
+  }
+});

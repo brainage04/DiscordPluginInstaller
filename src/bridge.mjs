@@ -181,8 +181,15 @@ function bridgeSource(token) {
       return;
     }
 
+    let formerNames = [];
     try {
       if (source) source = canonicalizeSource(source);
+      if (action === "install" || action === "reinstall") {
+        formerNames = JSON.parse(link.searchParams.get("formerNames") || "[]");
+        if (!Array.isArray(formerNames) || formerNames.some(name => typeof name !== "string")) {
+          throw new Error("Former plugin names must be a list of strings");
+        }
+      }
       if ((action === "install" || action === "reinstall") && !source) {
         throw new Error("Plugin source is required");
       }
@@ -199,8 +206,12 @@ function bridgeSource(token) {
       ? confirmInstall(action, name, source)
       : Promise.resolve();
     confirmation.then(() => {
-      if (action === "install") return install(name, source);
-      if (action === "reinstall") return reinstall(name, source);
+      if (action === "install" || action === "reinstall") {
+        const removed = [];
+        return sequence(formerNames, former => uninstall(former, "").then(result => removed.push(...result.uninstalled)))
+          .then(() => action === "install" ? install(name, source) : reinstall(name, source))
+          .then(result => ({ ...result, removed: [...removed, ...result.removed] }));
+      }
       if (action === "uninstall") return uninstall(name, source);
       if (action === "set-enabled") {
         return setEnabled(name, source, link.searchParams.get("enabled") === "true");
