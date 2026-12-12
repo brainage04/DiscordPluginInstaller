@@ -267,3 +267,23 @@ test("configures Vencord plugins without discarding existing settings", async ()
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("concurrent local Vencord settings updates do not collide on temp files", async () => {
+  const root = await mkdtemp(resolve(tmpdir(), "vencord-settings-concurrent-"));
+  const file = resolve(root, "settings", "settings.json");
+  await mkdir(resolve(root, "settings"), { recursive: true });
+  await writeFile(file, JSON.stringify({ plugins: {} }));
+
+  try {
+    await Promise.all([
+      configureVencordPlugins(["local"], [{ name: "Alpha" }], "enable", { file }),
+      configureVencordPlugins(["local"], [{ name: "Beta" }], "enable", { file }),
+      configureVencordPlugins(["local"], [{ name: "Gamma" }], "enable", { file }),
+      configureVencordPlugins(["local"], [{ name: "Delta" }], "enable", { file }),
+    ]);
+    const parsed = JSON.parse(await readFile(file, "utf8"));
+    assert.equal(typeof parsed.plugins, "object");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
