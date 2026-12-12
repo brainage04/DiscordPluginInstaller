@@ -67,6 +67,7 @@ interface BridgeSnapshot {
   lastReport: BridgeReport | null;
   lastAction: BridgeAction | null;
   opCountDelta: number;
+  reportCountDelta: number;
   expectedOk: boolean | null;
   expectedRestartRequired: boolean;
 }
@@ -90,10 +91,12 @@ class BridgeVmHost {
   confirmNext = true;
   seq = 0;
   opCount = 0;
+  reportCount = 0;
   lastUrl: string | null = null;
   lastReport: BridgeReport | null = null;
   lastAction: BridgeAction | null = null;
   lastOpDelta = 0;
+  lastReportDelta = 0;
   expectedOk: boolean | null = null;
   expectedRestartRequired = false;
   originalFetch = globalThis.fetch;
@@ -114,6 +117,7 @@ class BridgeVmHost {
     this.expected.set(ALPHA_LEGACY_URL, { name: 'AlphaOld', enabled: true });
 
     globalThis.fetch = (async (_url: unknown, options?: RequestInit) => {
+      this.reportCount += 1;
       if (options?.body && typeof options.body === 'string') {
         const rep = JSON.parse(options.body) as BridgeReport;
         this.reports.set(rep.requestId, rep);
@@ -300,6 +304,7 @@ class BridgeVmHost {
     this.expectedOk = null;
     this.expectedRestartRequired = false;
     const opsBefore = this.opCount;
+    const reportsBefore = this.reportCount;
 
     if (action.op === 'lifecycle') {
       if (action.kind === 'unload') {
@@ -310,6 +315,7 @@ class BridgeVmHost {
         this.loaded = true;
       }
       this.lastOpDelta = this.opCount - opsBefore;
+      this.lastReportDelta = this.reportCount - reportsBefore;
       return this.snapshot();
     }
 
@@ -324,6 +330,7 @@ class BridgeVmHost {
         await this.dispatchUrl(this.lastUrl, null);
       }
       this.lastOpDelta = this.opCount - opsBefore;
+      this.lastReportDelta = this.reportCount - reportsBefore;
       return this.snapshot();
     }
 
@@ -336,6 +343,7 @@ class BridgeVmHost {
       link.searchParams.set('callback', 'https://callback.example/result');
       this.lastReport = await this.dispatchUrl(link.toString(), `bad-${this.seq}`);
       this.lastOpDelta = this.opCount - opsBefore;
+      this.lastReportDelta = this.reportCount - reportsBefore;
       return this.snapshot();
     }
 
@@ -373,6 +381,7 @@ class BridgeVmHost {
     this.applyModel(action);
     this.lastReport = await this.dispatchUrl(urlStr, reqId);
     this.lastOpDelta = this.opCount - opsBefore;
+    this.lastReportDelta = this.reportCount - reportsBefore;
     return this.snapshot();
   }
 
@@ -395,6 +404,7 @@ class BridgeVmHost {
       lastReport: this.lastReport,
       lastAction: this.lastAction,
       opCountDelta: this.lastOpDelta,
+      reportCountDelta: this.lastReportDelta,
       expectedOk: this.expectedOk,
       expectedRestartRequired: this.expectedRestartRequired,
     };
@@ -459,12 +469,12 @@ export const bridgeVmSuite = test<BridgeAction, undefined, { bridge: typeof brid
     if (!act) return;
     if (act.op === 'badToken') {
       expect(snap.opCountDelta, 'bad-token-has-no-side-effects').toEqual(0);
-      expect(snap.lastReport, 'bad-token-sends-no-report').toEqual(null);
+      expect(snap.reportCountDelta, 'bad-token-sends-no-report').toEqual(0);
       return;
     }
     if (act.op === 'replayLast') {
       expect(snap.opCountDelta, 'replayed-request-id-has-no-side-effects').toEqual(0);
-      expect(snap.lastReport, 'replayed-request-sends-no-report').toEqual(null);
+      expect(snap.reportCountDelta, 'replayed-request-sends-no-report').toEqual(0);
       return;
     }
     if (act.op === 'lifecycle') {
@@ -472,10 +482,11 @@ export const bridgeVmSuite = test<BridgeAction, undefined, { bridge: typeof brid
     }
     if (!snap.loaded) {
       expect(snap.opCountDelta, 'unloaded-bridge-has-no-side-effects').toEqual(0);
-      expect(snap.lastReport, 'unloaded-bridge-sends-no-report').toEqual(null);
+      expect(snap.reportCountDelta, 'unloaded-bridge-sends-no-report').toEqual(0);
       return;
     }
 
+    expect(snap.reportCountDelta, 'loaded-authenticated-request-delivers-one-report').toEqual(1);
     assert(snap.lastReport !== null, 'loaded-authenticated-request-sends-report');
     assert(snap.expectedOk !== null, 'model-defined-expected-ok');
     expect(snap.lastReport.ok, 'report-ok-matches-reference-model').toEqual(snap.expectedOk);
