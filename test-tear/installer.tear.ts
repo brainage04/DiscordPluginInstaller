@@ -5,6 +5,7 @@ import { resolve } from 'node:path';
 import {
   BRIDGE_HOST,
   BRIDGE_NAME,
+  BRIDGE_SCHEME,
   BRIDGE_VERSION,
   prepareBridgeRepository,
 } from '../src/bridge.mjs';
@@ -13,21 +14,19 @@ import { getBridgeToken } from '../src/settings.mjs';
 
 const TEST_TOKEN = 'a'.repeat(64);
 const MANAGER_URL = 'https://plugins.example/Manager/';
-const ALPHA_V1 = 'https://plugins.example/Alpha-v1/';
-const ALPHA_V2 = 'https://plugins.example/Alpha-v2/';
+const ALPHA_LEGACY_URL = 'https://plugins.example/Alpha-legacy/';
+const ALPHA_V1_URL = 'https://plugins.example/Alpha-v1/';
+const ALPHA_V2_URL = 'https://plugins.example/Alpha-v2/';
 const BETA_URL = 'https://plugins.example/Beta/';
 const HTTP_URL = 'http://insecure.example/Bad/';
 
 const MANIFESTS: Record<string, { name: string }> = {
   [MANAGER_URL]: { name: BRIDGE_NAME },
-  [ALPHA_V1]: { name: 'AlphaOld' },
-  [ALPHA_V2]: { name: 'Alpha' },
+  [ALPHA_LEGACY_URL]: { name: 'AlphaOld' },
+  [ALPHA_V1_URL]: { name: 'Alpha' },
+  [ALPHA_V2_URL]: { name: 'Alpha' },
   [BETA_URL]: { name: 'Beta' },
 };
-
-// ---------------------------------------------------------------------------
-// 1. Revenge/Vendetta deep-link manager bridge VM state machine
-// ---------------------------------------------------------------------------
 
 type BridgeAction =
   | { op: 'install'; name: string; source: string; formerNames: string[]; confirm: boolean }
@@ -52,17 +51,30 @@ interface BridgeReport {
   uninstalled?: string[];
 }
 
+interface PluginSummary {
+  id: string;
+  name: string;
+  enabled: boolean;
+}
+
 interface BridgeSnapshot {
   managerPresent: boolean;
   activeListeners: number;
   loaded: boolean;
-  installedIds: string[];
-  installedSummary: Array<{ id: string; name: string; enabled: boolean }>;
+  installedSummary: PluginSummary[];
+  expectedSummary: PluginSummary[];
   duplicateNames: string[];
   lastReport: BridgeReport | null;
   lastAction: BridgeAction | null;
   opCountDelta: number;
-  lastConfirmAllowed: boolean;
+  expectedOk: boolean | null;
+  expectedRestartRequired: boolean;
+}
+
+function summarize(map: Map<string, { name: string; enabled: boolean }>): PluginSummary[] {
+  return [...map.entries()]
+    .map(([id, entry]) => ({ id, name: entry.name, enabled: entry.enabled }))
+    .sort((a, b) => a.id.localeCompare(b.id));
 }
 
 class BridgeVmHost {
@@ -70,6 +82,7 @@ class BridgeVmHost {
   source = '';
   readonly plant: boolean;
   readonly installed: Record<string, { enabled: boolean; manifest: { name: string } }> = {};
+  readonly expected = new Map<string, { name: string; enabled: boolean }>();
   readonly reports = new Map<string, BridgeReport>();
   readonly listeners = new Set<(event: { url: string }) => void>();
   plugin: { onLoad(): void; onUnload(): void } | null = null;
@@ -81,7 +94,8 @@ class BridgeVmHost {
   lastReport: BridgeReport | null = null;
   lastAction: BridgeAction | null = null;
   lastOpDelta = 0;
-  lastConfirmAllowed = true;
+  expectedOk: boolean | null = null;
+  expectedRestartRequired = false;
   originalFetch = globalThis.fetch;
 
   constructor(plant: boolean) {
@@ -95,7 +109,9 @@ class BridgeVmHost {
     delete (globalThis as Record<string, unknown>).__discordPluginManagerBridgeState;
 
     this.installed[MANAGER_URL] = { enabled: true, manifest: MANIFESTS[MANAGER_URL]! };
-    this.installed[ALPHA_V1] = { enabled: true, manifest: MANIFESTS[ALPHA_V1]! };
+    this.installed[ALPHA_LEGACY_URL] = { enabled: true, manifest: MANIFESTS[ALPHA_LEGACY_URL]! };
+    this.expected.set(MANAGER_URL, { name: BRIDGE_NAME, enabled: true });
+    this.expected.set(ALPHA_LEGACY_URL, { name: 'AlphaOld', enabled: true });
 
     globalThis.fetch = (async (_url: unknown, options?: RequestInit) => {
       if (options?.body && typeof options.body === 'string') {
@@ -177,6 +193,98 @@ class BridgeVmHost {
     }
   }
 
+  private matchingExpectedIds(name: string, source: string): string[] {
+    const out: string[] = [];
+    for (const [id, entry] of this.expected.entries()) {
+      if (id === source || (name !== '' && entry.name === name)) {
+        out.push(id);
+      }
+    }
+    return out;
+  }
+
+  private applyModel(action: BridgeAction): void {
+    this.expectedOk = null;
+    this.expectedRestartRequired = false;
+    if (!this.loaded) return;
+
+    if (action.op === 'status') {
+      this.expectedOk = true;
+      return;
+    }
+    if (action.op === 'install' || action.op === 'reinstall') {
+      if (!action.source.startsWith('https://') || !action.confirm) {
+        this.expectedOk = false;
+        return;
+      }
+      for (const former of action.formerNames) {
+        const formerIds = this.matchingExpectedIds(former, '');
+        if (formerIds.includes(MANAGER_URL)) {
+          this.expectedOk = false;
+          return;
+        }
+        for (const id of formerIds) this.expected.delete(id);
+      }
+      const duplicates = this.matchingExpectedIds(action.name, action.source).filter((id) => id !== action.source);
+      if (duplicates.includes(MANAGER_URL)) {
+        this.expectedOk = false;
+        return;
+      }
+      for (const id of duplicates) this.expected.delete(id);
+
+      const existing = this.expected.get(action.source);
+      if (action.op === 'install') {
+        if (!existing) {
+          this.expected.set(action.source, {
+            name: MANIFESTS[action.source]?.name ?? action.source,
+            enabled: true,
+          });
+        }
+        this.expectedOk = true;
+        return;
+      }
+
+      if (!existing) {
+        this.expected.set(action.source, {
+          name: MANIFESTS[action.source]?.name ?? action.source,
+          enabled: true,
+        });
+      } else if (action.source === MANAGER_URL) {
+        this.expectedRestartRequired = true;
+      } else {
+        existing.enabled = true;
+      }
+      this.expectedOk = true;
+      return;
+    }
+
+    if (action.op === 'uninstall') {
+      const ids = this.matchingExpectedIds(action.name, action.source);
+      for (const id of ids) {
+        if (id === MANAGER_URL) {
+          this.expectedOk = false;
+          return;
+        }
+        this.expected.delete(id);
+      }
+      this.expectedOk = true;
+      return;
+    }
+
+    if (action.op === 'setEnabled') {
+      const ids = this.matchingExpectedIds(action.name, action.source);
+      if (ids.length === 0) {
+        this.expectedOk = false;
+        return;
+      }
+      for (const id of ids) {
+        const entry = this.expected.get(id);
+        if (entry) entry.enabled = action.enabled;
+      }
+      this.expectedOk = true;
+    }
+  }
+
   private async dispatchUrl(url: string, requestId: string | null): Promise<BridgeReport | null> {
     for (const listener of [...this.listeners]) {
       listener({ url });
@@ -189,7 +297,8 @@ class BridgeVmHost {
   async step(action: BridgeAction): Promise<BridgeSnapshot> {
     this.lastAction = action;
     this.lastReport = null;
-    this.lastConfirmAllowed = true;
+    this.expectedOk = null;
+    this.expectedRestartRequired = false;
     const opsBefore = this.opCount;
 
     if (action.op === 'lifecycle') {
@@ -207,7 +316,6 @@ class BridgeVmHost {
     if (action.op === 'replayLast') {
       if (this.lastUrl && this.loaded) {
         if (this.plant) {
-          // Simulate a broken dedup table by clearing handled state before replay.
           const st = (globalThis as Record<string, unknown>).__discordPluginManagerBridgeState as
             | { handled: Record<string, boolean> }
             | undefined;
@@ -220,7 +328,7 @@ class BridgeVmHost {
     }
 
     if (action.op === 'badToken') {
-      const link = new URL(`discord-plugin-installer://${BRIDGE_HOST}`);
+      const link = new URL(`${BRIDGE_SCHEME}//${BRIDGE_HOST}`);
       link.searchParams.set('token', 'b'.repeat(64));
       link.searchParams.set('request', `bad-${++this.seq}`);
       link.searchParams.set('action', 'uninstall');
@@ -232,7 +340,7 @@ class BridgeVmHost {
     }
 
     const reqId = `req-${++this.seq}`;
-    const link = new URL(`discord-plugin-installer://${BRIDGE_HOST}`);
+    const link = new URL(`${BRIDGE_SCHEME}//${BRIDGE_HOST}`);
     link.searchParams.set('token', TEST_TOKEN);
     link.searchParams.set('request', reqId);
     link.searchParams.set('callback', 'https://callback.example/result');
@@ -241,7 +349,6 @@ class BridgeVmHost {
       link.searchParams.set('action', 'status');
     } else if (action.op === 'install' || action.op === 'reinstall') {
       this.confirmNext = action.confirm;
-      this.lastConfirmAllowed = action.confirm;
       link.searchParams.set('action', action.op);
       if (action.name) link.searchParams.set('name', action.name);
       if (action.source) link.searchParams.set('source', action.source);
@@ -263,6 +370,7 @@ class BridgeVmHost {
     if (this.loaded) {
       this.lastUrl = urlStr;
     }
+    this.applyModel(action);
     this.lastReport = await this.dispatchUrl(urlStr, reqId);
     this.lastOpDelta = this.opCount - opsBefore;
     return this.snapshot();
@@ -281,13 +389,14 @@ class BridgeVmHost {
       managerPresent: Boolean(this.installed[MANAGER_URL]),
       activeListeners: this.listeners.size,
       loaded: this.loaded,
-      installedIds: summary.map((s) => s.id),
       installedSummary: summary,
+      expectedSummary: summarize(this.expected),
       duplicateNames,
       lastReport: this.lastReport,
       lastAction: this.lastAction,
       opCountDelta: this.lastOpDelta,
-      lastConfirmAllowed: this.lastConfirmAllowed,
+      expectedOk: this.expectedOk,
+      expectedRestartRequired: this.expectedRestartRequired,
     };
   }
 }
@@ -307,19 +416,19 @@ const bridgeVmHost = host<BridgeVmHost, BridgeAction, BridgeSnapshot, BridgeSnap
   close: (h) => h.close(),
 });
 
-export const bridgeVmSuite = test<BridgeAction, { steps: number }, { bridge: typeof bridgeVmHost }>({
+export const bridgeVmSuite = test<BridgeAction, undefined, { bridge: typeof bridgeVmHost }>({
   id: 'dpi-manager-bridge-vm',
   bug: 'replay-executes-twice',
   maxSteps: 18,
   hosts: { bridge: bridgeVmHost },
-  state: () => ({ steps: 0 }),
   choices(): Choice<BridgeAction>[] {
     return [
-      choice<BridgeAction>({ op: 'install', name: 'Alpha', source: ALPHA_V2, formerNames: ['AlphaOld'], confirm: true }),
-      choice<BridgeAction>({ op: 'install', name: 'Alpha', source: ALPHA_V2, formerNames: ['AlphaOld'], confirm: false }),
+      choice<BridgeAction>({ op: 'install', name: 'Alpha', source: ALPHA_V1_URL, formerNames: ['AlphaOld'], confirm: true }),
+      choice<BridgeAction>({ op: 'install', name: 'Alpha', source: ALPHA_V2_URL, formerNames: ['AlphaOld'], confirm: true }),
+      choice<BridgeAction>({ op: 'install', name: 'Alpha', source: ALPHA_V2_URL, formerNames: ['AlphaOld'], confirm: false }),
       choice<BridgeAction>({ op: 'install', name: 'Beta', source: BETA_URL, formerNames: [], confirm: true }),
       choice<BridgeAction>({ op: 'install', name: 'Bad', source: HTTP_URL, formerNames: [], confirm: true }),
-      choice<BridgeAction>({ op: 'reinstall', name: 'Alpha', source: ALPHA_V2, formerNames: ['AlphaOld'], confirm: true }),
+      choice<BridgeAction>({ op: 'reinstall', name: 'Alpha', source: ALPHA_V2_URL, formerNames: ['AlphaOld'], confirm: true }),
       choice<BridgeAction>({ op: 'reinstall', name: 'Beta', source: BETA_URL, formerNames: [], confirm: false }),
       choice<BridgeAction>({ op: 'reinstall', name: BRIDGE_NAME, source: MANAGER_URL, formerNames: [], confirm: true }),
       choice<BridgeAction>({ op: 'uninstall', name: 'Alpha', source: '' }),
@@ -344,39 +453,48 @@ export const bridgeVmSuite = test<BridgeAction, { steps: number }, { bridge: typ
     assert(snap.managerPresent, 'bridge-cannot-remove-itself');
     expect(snap.activeListeners, 'listener-count-matches-lifecycle').toEqual(snap.loaded ? 1 : 0);
     expect(snap.duplicateNames, 'no-duplicate-plugin-names').toEqual([]);
+    expect(snap.installedSummary, 'installed-plugins-match-reference-model').toEqual(snap.expectedSummary);
 
     const act = snap.lastAction;
     if (!act) return;
     if (act.op === 'badToken') {
       expect(snap.opCountDelta, 'bad-token-has-no-side-effects').toEqual(0);
       expect(snap.lastReport, 'bad-token-sends-no-report').toEqual(null);
+      return;
     }
     if (act.op === 'replayLast') {
       expect(snap.opCountDelta, 'replayed-request-id-has-no-side-effects').toEqual(0);
+      expect(snap.lastReport, 'replayed-request-sends-no-report').toEqual(null);
+      return;
     }
-    if (snap.loaded && act.op === 'status' && snap.lastReport) {
-      assert(snap.lastReport.ok, 'status-succeeds');
+    if (act.op === 'lifecycle') {
+      return;
+    }
+    if (!snap.loaded) {
+      expect(snap.opCountDelta, 'unloaded-bridge-has-no-side-effects').toEqual(0);
+      expect(snap.lastReport, 'unloaded-bridge-sends-no-report').toEqual(null);
+      return;
+    }
+
+    assert(snap.lastReport !== null, 'loaded-authenticated-request-sends-report');
+    assert(snap.expectedOk !== null, 'model-defined-expected-ok');
+    expect(snap.lastReport.ok, 'report-ok-matches-reference-model').toEqual(snap.expectedOk);
+    if (snap.expectedRestartRequired) {
+      expect(snap.lastReport.restartRequired, 'self-reinstall-requires-restart').toEqual(true);
+    }
+    if (act.op === 'status') {
       expect(snap.lastReport.bridgeVersion, 'status-reports-bridge-version').toEqual(BRIDGE_VERSION);
       const reported = [...(snap.lastReport.plugins ?? [])].sort((a, b) => a.id.localeCompare(b.id));
-      expect(reported, 'status-matches-installed-plugins').toEqual(snap.installedSummary);
+      expect(reported, 'status-matches-reference-model').toEqual(snap.expectedSummary);
     }
-    if (snap.loaded && (act.op === 'install' || act.op === 'reinstall') && !act.confirm && snap.lastReport) {
-      assert(!snap.lastReport.ok, 'cancelled-install-reports-failure');
+    if ((act.op === 'install' || act.op === 'reinstall') && !act.confirm) {
       expect(snap.opCountDelta, 'cancelled-install-makes-zero-mutations').toEqual(0);
     }
-    if (snap.loaded && act.op === 'install' && act.source === HTTP_URL && snap.lastReport) {
-      assert(!snap.lastReport.ok, 'non-https-source-rejected');
+    if (act.op === 'install' && act.source === HTTP_URL) {
       expect(snap.opCountDelta, 'non-https-source-makes-zero-mutations').toEqual(0);
-    }
-    if (snap.loaded && act.op === 'uninstall' && (act.name === BRIDGE_NAME || act.source === MANAGER_URL) && snap.lastReport) {
-      assert(!snap.lastReport.ok, 'self-uninstall-rejected');
     }
   },
 });
-
-// ---------------------------------------------------------------------------
-// 2. Vencord filesystem lifecycle + settings.json + concurrent bridge token
-// ---------------------------------------------------------------------------
 
 type FsAction =
   | { op: 'build'; operation: 'install' | 'reinstall' | 'uninstall'; target: 'alpha' | 'beta' | 'both' }
@@ -389,6 +507,7 @@ interface FsSnapshot {
   alphaCustomOptionPreserved: boolean;
   dirsMatchModel: boolean;
   settingsMatchModel: boolean;
+  concurrentOrderValid: boolean;
   tokenValid: boolean;
   tokenStable: boolean;
   noTempFilesLeft: boolean;
@@ -430,6 +549,7 @@ class VencordFsHost {
   };
   seenToken: string | null = null;
   tokenStable = true;
+  concurrentOrderValid = true;
   concurrentError: string | null = null;
 
   constructor(plant: boolean) {
@@ -569,9 +689,7 @@ class VencordFsHost {
       this.settingsModel = this.applyConfigureModel(preSettings, configures[0]!);
     } else if (configures.length === 2) {
       const [c1, c2] = configures as [Extract<FsAction, { op: 'configure' }>, Extract<FsAction, { op: 'configure' }>];
-      const candidates = [
-        this.applyConfigureModel(preSettings, c1),
-        this.applyConfigureModel(preSettings, c2),
+      const serialOrderings = [
         this.applyConfigureModel(this.applyConfigureModel(preSettings, c1), c2),
         this.applyConfigureModel(this.applyConfigureModel(preSettings, c2), c1),
       ];
@@ -579,13 +697,13 @@ class VencordFsHost {
         plugins: Record<string, { enabled: boolean; custom?: string }>;
       };
       const diskNorm = JSON.stringify(Object.fromEntries(Object.entries(disk.plugins).sort()));
-      const matched = candidates.find(
+      const matched = serialOrderings.find(
         (cand) => JSON.stringify(Object.fromEntries(Object.entries(cand).sort())) === diskNorm,
       );
       if (matched) {
         this.settingsModel = matched;
       } else {
-        this.settingsModel = candidates[2]!;
+        this.concurrentOrderValid = false;
       }
     }
 
@@ -625,6 +743,7 @@ class VencordFsHost {
       alphaCustomOptionPreserved,
       dirsMatchModel,
       settingsMatchModel,
+      concurrentOrderValid: this.concurrentOrderValid,
       tokenValid: this.seenToken === null || /^[a-f0-9]{64}$/.test(this.seenToken),
       tokenStable: this.tokenStable,
       noTempFilesLeft,
@@ -656,13 +775,12 @@ const vencordFsHost = host<VencordFsHost, FsAction, FsSnapshot, FsSnapshot>({
   close: (h) => h.close(),
 });
 
-export const vencordFsSuite = test<FsAction, { ops: number }, { fs: typeof vencordFsHost }>({
+export const vencordFsSuite = test<FsAction, undefined, { fs: typeof vencordFsHost }>({
   id: 'dpi-vencord-filesystem-lifecycle',
   bug: 'delete-unrelated-plugin',
   maxSteps: 14,
   concurrency: 2,
   hosts: { fs: vencordFsHost },
-  state: () => ({ ops: 0 }),
   choices(): Choice<FsAction>[] {
     return [
       choice<FsAction>({ op: 'build', operation: 'install', target: 'alpha' }),
@@ -686,6 +804,7 @@ export const vencordFsSuite = test<FsAction, { ops: number }, { fs: typeof venco
   check(w) {
     const snap = w.snapshots.fs;
     expect(snap.concurrentError, 'no-concurrent-filesystem-errors').toEqual(null);
+    assert(snap.concurrentOrderValid, 'concurrent-configure-is-serializable');
     assert(snap.unrelatedDirPreserved, 'unrelated-userplugin-dir-preserved');
     assert(snap.unrelatedSettingPreserved, 'unrelated-settings-preserved');
     assert(snap.alphaCustomOptionPreserved, 'plugin-custom-options-preserved');
@@ -696,5 +815,3 @@ export const vencordFsSuite = test<FsAction, { ops: number }, { fs: typeof venco
     assert(snap.noTempFilesLeft, 'no-stale-temp-files-left');
   },
 });
-
-export default [bridgeVmSuite, vencordFsSuite];

@@ -169,22 +169,45 @@ function updatePluginSettings(settings, plugins, operation) {
   return settings;
 }
 
+const localSettingsLocks = new Map();
+
+async function withFileLock(file, operation) {
+  const previous = localSettingsLocks.get(file) ?? Promise.resolve();
+  let release;
+  const current = new Promise(resolveLock => {
+    release = resolveLock;
+  });
+  const chained = previous.then(() => current);
+  localSettingsLocks.set(file, chained);
+  await previous;
+  try {
+    return await operation();
+  } finally {
+    release();
+    if (localSettingsLocks.get(file) === chained) {
+      localSettingsLocks.delete(file);
+    }
+  }
+}
+
 async function configureLocalVencord(plugins, operation, explicitFile) {
   const file = explicitFile
     ? resolve(explicitFile)
     : resolve(process.env.XDG_CONFIG_HOME || resolve(homedir(), ".config"), "vesktop", "settings", "settings.json");
-  let settings = {};
-  try {
-    settings = JSON.parse(await readFile(file, "utf8"));
-  } catch (error) {
-    if (error?.code !== "ENOENT") throw error;
-  }
-  updatePluginSettings(settings, plugins, operation);
-  await mkdir(dirname(file), { recursive: true });
-  const temporary = `${file}.tmp-${process.pid}-${randomUUID()}`;
-  await writeFile(temporary, `${JSON.stringify(settings, null, 4)}\n`);
-  await rename(temporary, file);
-  return file;
+  return withFileLock(file, async () => {
+    let settings = {};
+    try {
+      settings = JSON.parse(await readFile(file, "utf8"));
+    } catch (error) {
+      if (error?.code !== "ENOENT") throw error;
+    }
+    updatePluginSettings(settings, plugins, operation);
+    await mkdir(dirname(file), { recursive: true });
+    const temporary = `${file}.tmp-${process.pid}-${randomUUID()}`;
+    await writeFile(temporary, `${JSON.stringify(settings, null, 4)}\n`);
+    await rename(temporary, file);
+    return file;
+  });
 }
 
 async function configureRemoteVencord(host, plugins, operation, explicitFile) {

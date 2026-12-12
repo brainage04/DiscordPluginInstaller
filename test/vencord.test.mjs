@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import test from "node:test";
@@ -268,7 +268,7 @@ test("configures Vencord plugins without discarding existing settings", async ()
   }
 });
 
-test("concurrent local Vencord settings updates do not collide on temp files", async () => {
+test("concurrent local Vencord settings updates preserve every update without temp-file collisions", async () => {
   const root = await mkdtemp(resolve(tmpdir(), "vencord-settings-concurrent-"));
   const file = resolve(root, "settings", "settings.json");
   await mkdir(resolve(root, "settings"), { recursive: true });
@@ -282,7 +282,13 @@ test("concurrent local Vencord settings updates do not collide on temp files", a
       configureVencordPlugins(["local"], [{ name: "Delta" }], "enable", { file }),
     ]);
     const parsed = JSON.parse(await readFile(file, "utf8"));
-    assert.equal(typeof parsed.plugins, "object");
+    assert.deepEqual(parsed.plugins, {
+      Alpha: { enabled: true },
+      Beta: { enabled: true },
+      Gamma: { enabled: true },
+      Delta: { enabled: true },
+    });
+    assert.deepEqual(await readdir(resolve(root, "settings")), ["settings.json"]);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
