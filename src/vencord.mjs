@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { access, copyFile, cp, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
@@ -180,7 +181,7 @@ async function configureLocalVencord(plugins, operation, explicitFile) {
   }
   updatePluginSettings(settings, plugins, operation);
   await mkdir(dirname(file), { recursive: true });
-  const temporary = `${file}.tmp-${process.pid}`;
+  const temporary = `${file}.tmp-${process.pid}-${randomUUID()}`;
   await writeFile(temporary, `${JSON.stringify(settings, null, 4)}\n`);
   await rename(temporary, file);
   return file;
@@ -193,7 +194,7 @@ async function configureRemoteVencord(host, plugins, operation, explicitFile) {
   const settings = JSON.parse(await run("ssh", [host, readCommand], { capture: true }));
   updatePluginSettings(settings, plugins, operation);
   const encoded = Buffer.from(`${JSON.stringify(settings, null, 4)}\n`).toString("base64");
-  const temporary = `${file}.tmp-${process.pid}`;
+  const temporary = `${file}.tmp-${process.pid}-${randomUUID()}`;
   const writeCommand = [
     `mkdir -p ${shellQuote(dirname(file))}`,
     `printf %s ${shellQuote(encoded)} | base64 -d > ${shellQuote(temporary)}`,
