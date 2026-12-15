@@ -1,11 +1,12 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { access, copyFile, cp, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { copyFile, cp, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
 
 import { knownNames, pluginDirectories } from "./catalog.mjs";
 import { delay, run, shellQuote } from "./process.mjs";
+import { exists } from "./repositories.mjs";
 
 export const VENCORD_RUNTIME_FILES = [
   "vencordDesktopMain.js",
@@ -15,15 +16,6 @@ export const VENCORD_RUNTIME_FILES = [
 ];
 
 export const VENCORD_REPOSITORY = "https://github.com/Vendicated/Vencord.git";
-
-async function exists(path) {
-  try {
-    await access(path);
-    return true;
-  } catch {
-    return false;
-  }
-}
 
 export async function prepareVencordWorkspace(sourceDirectory, options = {}) {
   const source = resolve(sourceDirectory);
