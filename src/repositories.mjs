@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 
 import { run } from "./process.mjs";
 
-async function exists(path) {
+export async function exists(path) {
   try {
     await access(path);
     return true;

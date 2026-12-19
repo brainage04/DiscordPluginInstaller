@@ -23,7 +23,7 @@ export async function loadCatalog(path = resolve(ROOT, "catalog.json")) {
     if (plugin.revengeSource !== undefined && !isPublishedSource(plugin.revengeSource)) {
       throw new Error(`Invalid revengeSource in catalog entry: ${plugin.name} (must be an https URL ending in /)`);
     }
-    for (const name of [plugin.name, ...plugin.renamedFrom.map(former => former.name)]) {
+    for (const name of knownNames(plugin)) {
       const key = name.toLowerCase();
       if (names.has(key)) throw new Error(`Duplicate plugin name: ${name}`);
       names.add(key);
@@ -42,15 +42,10 @@ function isPublishedSource(value) {
   }
 }
 
-/** Names the plugin is or was installed under; earlier names come from catalog renames. */
 export function knownNames(plugin) {
   return [plugin.name, ...(plugin.renamedFrom ?? []).map(former => former.name)];
 }
 
-/**
- * Splits Revenge plugins into those installed from their published source URL and those that must be
- * built and served locally (no published source, or a --repository override).
- */
 export function partitionRevengeSources(plugins, overrides = new Map()) {
   const published = new Map();
   const local = [];
@@ -61,7 +56,6 @@ export function partitionRevengeSources(plugins, overrides = new Map()) {
   return { published, local };
 }
 
-/** Vencord userplugin directories the plugin is or was installed in. */
 export function pluginDirectories(plugin) {
   return [plugin.directory, ...(plugin.renamedFrom ?? []).map(former => former.directory)];
 }

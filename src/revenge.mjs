@@ -1,6 +1,6 @@
 import { createHmac, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { access, mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -15,6 +15,7 @@ import {
 } from "./bridge.mjs";
 import { AndroidController } from "./android.mjs";
 import { run } from "./process.mjs";
+import { exists } from "./repositories.mjs";
 import { getBridgeToken } from "./settings.mjs";
 
 const CONFIRM_INSTALL_TIMEOUT_MS = 120_000;
@@ -25,15 +26,6 @@ const CONTENT_TYPES = {
   ".json": "application/json; charset=utf-8",
   ".js": "text/javascript; charset=utf-8"
 };
-
-async function exists(path) {
-  try {
-    await access(path);
-    return true;
-  } catch {
-    return false;
-  }
-}
 
 export async function createPluginServer(plugins, repositories, options = {}) {
   const routes = new Map();
