@@ -176,6 +176,11 @@ test("a broken replacement keeps the pruned and renamed installed copies", async
     await rm(resolve(repository, "index.ts"), { recursive: true });
     await writeFile(resolve(repository, "index.ts"), "export default {};");
     await assert.rejects(build, /missing its vencord directory/);
+    const inPlace = new Map([["Alpha", dirname(installed[0])]]);
+    await assert.rejects(
+      buildVencordPlugins(resolve(root, "workspace"), "reinstall", [plugin], inPlace, { run: async () => "" }),
+      /missing its common directory/
+    );
     for (const file of installed) assert.equal(await readFile(file, "utf8"), "installed");
   } finally {
     await rm(root, { recursive: true, force: true });

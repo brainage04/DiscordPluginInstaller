@@ -95,10 +95,7 @@ export async function buildVencordPlugins(sourceDirectory, operation, plugins, r
     }
   } else {
     // Pruning and renames delete installed copies, so every replacement must be usable first.
-    for (const plugin of plugins) {
-      const repository = resolve(repositories.get(plugin.name));
-      if (repository !== resolve(userplugins, plugin.directory)) await pluginEntry(repository);
-    }
+    for (const plugin of plugins) await pluginEntry(repositories.get(plugin.name));
     const repositoryDirectories = new Set(
       [...repositories.values()].map(directory => resolve(directory))
     );
