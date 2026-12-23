@@ -16,6 +16,18 @@ test("opens manager URLs only while Revenge is already foregrounded", async () =
   assert.match(commands.at(-1), /^am start .*--activity-no-animation/);
 });
 
+test("treats the first visible task as the foreground task", async () => {
+  const revengeLine = "  * Task{a1 #11 type=standard I=app.revenge/com.discord.main.MainDefault visible=true}";
+  const readerLine = "  * Task{b2 #12 type=standard I=com.example.reader/.Main visible=true}";
+  const controller = new AndroidController("phone");
+
+  controller.shell = async () => `${revengeLine}\n${readerLine}`;
+  assert.equal(await controller.isReady(), true);
+
+  controller.shell = async () => `${readerLine}\n${revengeLine}`;
+  assert.equal(await controller.isReady(), false);
+});
+
 test("refuses to cover another app while the device is unlocked", async () => {
   const controller = new AndroidController("phone");
   const commands = [];

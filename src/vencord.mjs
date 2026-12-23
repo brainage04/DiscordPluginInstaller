@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { copyFile, cp, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { copyFile, cp, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
 
@@ -41,8 +41,30 @@ export async function prepareVencordWorkspace(sourceDirectory, options = {}) {
   return source;
 }
 
+async function pathType(path) {
+  const entry = await stat(path).catch(() => null);
+  if (entry?.isFile()) return "file";
+  return entry?.isDirectory() ? "directory" : null;
+}
+
+async function pluginEntry(repositoryDirectory) {
+  const entry = await pathType(resolve(repositoryDirectory, "index.ts")) === "file"
+    ? "index.ts"
+    : await pathType(resolve(repositoryDirectory, "index.tsx")) === "file" ? "index.tsx" : null;
+  if (!entry) {
+    throw new Error(`Plugin source is missing its entry file: ${repositoryDirectory}`);
+  }
+  for (const directory of ["common", "vencord"]) {
+    if (await pathType(resolve(repositoryDirectory, directory)) !== "directory") {
+      throw new Error(`Plugin source is missing its ${directory} directory: ${repositoryDirectory}`);
+    }
+  }
+  return entry;
+}
+
 export async function copyPluginSource(repositoryDirectory, destination) {
   if (resolve(repositoryDirectory) === resolve(destination)) return;
+  const entry = await pluginEntry(repositoryDirectory);
   await Promise.all([
     rm(resolve(destination, "index.ts"), { force: true }),
     rm(resolve(destination, "index.tsx"), { force: true }),
@@ -50,7 +72,6 @@ export async function copyPluginSource(repositoryDirectory, destination) {
     rm(resolve(destination, "vencord"), { recursive: true, force: true })
   ]);
   await mkdir(destination, { recursive: true });
-  const entry = await exists(resolve(repositoryDirectory, "index.ts")) ? "index.ts" : "index.tsx";
   await copyFile(resolve(repositoryDirectory, entry), resolve(destination, entry));
   await cp(resolve(repositoryDirectory, "common"), resolve(destination, "common"), { recursive: true });
   await cp(resolve(repositoryDirectory, "vencord"), resolve(destination, "vencord"), { recursive: true });
@@ -73,6 +94,11 @@ export async function buildVencordPlugins(sourceDirectory, operation, plugins, r
       }
     }
   } else {
+    // Pruning and renames delete installed copies, so every replacement must be usable first.
+    for (const plugin of plugins) {
+      const repository = resolve(repositories.get(plugin.name));
+      if (repository !== resolve(userplugins, plugin.directory)) await pluginEntry(repository);
+    }
     const repositoryDirectories = new Set(
       [...repositories.values()].map(directory => resolve(directory))
     );
@@ -202,21 +228,23 @@ async function configureLocalVencord(plugins, operation, explicitFile) {
   });
 }
 
-async function configureRemoteVencord(host, plugins, operation, explicitFile) {
-  const home = (await run("ssh", [host, "printf %s \"$HOME\""], { capture: true })).trim();
+async function configureRemoteVencord(host, plugins, operation, explicitFile, runCommand) {
+  const home = (await runCommand("ssh", [host, "printf %s \"$HOME\""], { capture: true })).trim();
   const file = explicitFile || `${home}/.config/vesktop/settings/settings.json`;
-  const readCommand = `if test -f ${shellQuote(file)}; then cat ${shellQuote(file)}; else printf '{}'; fi`;
-  const settings = JSON.parse(await run("ssh", [host, readCommand], { capture: true }));
-  updatePluginSettings(settings, plugins, operation);
-  const encoded = Buffer.from(`${JSON.stringify(settings, null, 4)}\n`).toString("base64");
-  const temporary = `${file}.tmp-${process.pid}-${randomUUID()}`;
-  const writeCommand = [
-    `mkdir -p ${shellQuote(dirname(file))}`,
-    `printf %s ${shellQuote(encoded)} | base64 -d > ${shellQuote(temporary)}`,
-    `mv ${shellQuote(temporary)} ${shellQuote(file)}`
-  ].join(" && ");
-  await run("ssh", [host, writeCommand]);
-  return `${host}:${file}`;
+  return withFileLock(`${host}:${file}`, async () => {
+    const readCommand = `if test -f ${shellQuote(file)}; then cat ${shellQuote(file)}; else printf '{}'; fi`;
+    const settings = JSON.parse(await runCommand("ssh", [host, readCommand], { capture: true }));
+    updatePluginSettings(settings, plugins, operation);
+    const encoded = Buffer.from(`${JSON.stringify(settings, null, 4)}\n`).toString("base64");
+    const temporary = `${file}.tmp-${process.pid}-${randomUUID()}`;
+    const writeCommand = [
+      `mkdir -p ${shellQuote(dirname(file))}`,
+      `printf %s ${shellQuote(encoded)} | base64 -d > ${shellQuote(temporary)}`,
+      `mv ${shellQuote(temporary)} ${shellQuote(file)}`
+    ].join(" && ");
+    await runCommand("ssh", [host, writeCommand]);
+    return `${host}:${file}`;
+  });
 }
 
 export async function configureVencordPlugins(targets, plugins, operation, options = {}) {
@@ -227,7 +255,7 @@ export async function configureVencordPlugins(targets, plugins, operation, optio
   for (const target of targets) {
     const file = target === "local"
       ? await configureLocalVencord(plugins, operation, options.file)
-      : await configureRemoteVencord(target, plugins, operation, options.file);
+      : await configureRemoteVencord(target, plugins, operation, options.file, options.run || run);
     const verb = operation === "uninstall"
       ? "Removed settings for"
       : `${operation === "enable" ? "Enabled" : "Disabled"}`;

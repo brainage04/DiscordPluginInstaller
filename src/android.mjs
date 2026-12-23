@@ -47,7 +47,7 @@ export class AndroidController {
     const visibleTasks = [...activities.matchAll(
       /^\s+\* Task\{[^\n]*#(\d+)[^\n]*\bI=([a-zA-Z0-9._]+)\/\S+[^\n]*\bvisible=true\b/gm
     )];
-    const visibleTask = visibleTasks.at(-1);
+    const visibleTask = visibleTasks.at(0);
     if (!visibleTask) return;
     return { id: Number(visibleTask[1]), packageName: visibleTask[2] };
   }

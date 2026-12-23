@@ -81,6 +81,54 @@ test("rejects a revengeSource that is not an https directory URL", async () => {
   }
 });
 
+test("selects defaults alongside explicit plugins and matches magic names case-insensitively", () => {
+  assert.deepEqual(selectPlugins(catalog, "vencord", ["default", "Two"]).map(plugin => plugin.name), ["One", "Two"]);
+  assert.deepEqual(selectPlugins(catalog, "vencord", ["ALL"]).map(plugin => plugin.name), ["One", "Two"]);
+  assert.deepEqual(selectPlugins(catalog, "vencord", ["Default"]).map(plugin => plugin.name), ["One"]);
+  assert.throws(() => selectPlugins(catalog, "vencord", ["default", "Bogus"]), /Unknown vencord plugin: Bogus/);
+});
+
+test("rejects catalog names and directories that escape their parent directory", async () => {
+  for (const bad of [
+    entry("Current", { directory: "../outside" }),
+    entry("Current", { directory: "nested/dir" }),
+    entry("Current", { directory: "/absolute" }),
+    entry("../evil"),
+    entry("Current", { renamedFrom: [{ name: "Old", directory: "../outside" }] })
+  ]) {
+    await withCatalog([bad], async file => await assert.rejects(loadCatalog(file), /Invalid (renamedFrom in catalog entry|plugin catalog entry)/));
+  }
+});
+
+test("rejects duplicate plugin directories across catalog entries", async () => {
+  await withCatalog(
+    [entry("One", { directory: "shared.vesktop" }), entry("Two", { directory: "shared.vesktop" })],
+    async file => await assert.rejects(loadCatalog(file), /Duplicate plugin directory: shared\.vesktop/)
+  );
+});
+
+test("rejects repository URLs that are not plain HTTPS clone URLs", async () => {
+  for (const repository of [
+    "ext::sh -c echo pwned",
+    "--upload-pack=touch /tmp/pwned",
+    "http://example.com/repo.git",
+    "https:/example.com/repo.git",
+    "https://user:pass@example.com/repo.git"
+  ]) {
+    await withCatalog(
+      [entry("Current", { repository })],
+      async file => await assert.rejects(loadCatalog(file), /Invalid plugin catalog entry/)
+    );
+  }
+});
+
+test("matches local repository overrides to plugin names case-insensitively", () => {
+  const plugins = [{ name: "Overridden", revengeSource: "https://example.com/Overridden/" }];
+  const { published, local } = partitionRevengeSources(plugins, new Map([["overridden", "/src/overridden"]]));
+  assert.equal(published.size, 0);
+  assert.deepEqual(local.map(plugin => plugin.name), ["Overridden"]);
+});
+
 test("installs from the published source unless a local repository overrides it", () => {
   const plugins = [
     { name: "Published", revengeSource: "https://example.com/Published/" },

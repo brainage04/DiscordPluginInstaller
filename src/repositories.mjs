@@ -21,9 +21,20 @@ export async function prepareRepositories(plugins, options = {}) {
   const cacheDirectory = resolve(options.cacheDirectory || defaultCacheDirectory());
   await mkdir(cacheDirectory, { recursive: true });
 
+  const overrides = new Map(
+    [...(options.overrides ?? new Map()).entries()].map(([name, path]) => [name.toLowerCase(), path])
+  );
+  const selectedNames = new Set(plugins.map(plugin => plugin.name.toLowerCase()));
+  for (const [name, path] of options.overrides ?? []) {
+    if (!selectedNames.has(name.toLowerCase())) {
+      throw new Error(`--repository override for unselected plugin: ${name}`);
+    }
+    if (!path) throw new Error(`--repository override for ${name} has an empty path`);
+  }
+
   const prepared = new Map();
   for (const plugin of plugins) {
-    const override = options.overrides?.get(plugin.name);
+    const override = overrides.get(plugin.name.toLowerCase());
     if (override) {
       const repositoryDirectory = resolve(override);
       if (!await exists(resolve(repositoryDirectory, "index.ts")) && !await exists(resolve(repositoryDirectory, "index.tsx"))) {

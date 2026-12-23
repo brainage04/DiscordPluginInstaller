@@ -217,19 +217,19 @@ export async function manageRevengePlugins(operation, plugins, repositories, opt
   const controller = new AndroidController(options.target);
   const token = await getBridgeToken();
   const bridgeDirectory = await mkdtemp(join(tmpdir(), "discord-plugin-manager-bridge-"));
-  const bridgeRepository = await prepareBridgeRepository(bridgeDirectory, token);
-  const includesPluginSources = operation !== "uninstall";
-  const publishedSources = options.publishedSources ?? new Map();
-  const servedPlugins = [
-    { name: BRIDGE_NAME },
-    ...(includesPluginSources ? plugins.filter(plugin => !publishedSources.has(plugin.name)) : [])
-  ];
-  const servedRepositories = new Map(includesPluginSources ? repositories : []);
-  servedRepositories.set(BRIDGE_NAME, bridgeRepository);
-  const pluginServer = await createPluginServer(servedPlugins, servedRepositories, { ...options, bridgeToken: token });
-  const sourceFor = plugin => publishedSources.get(plugin.name) ?? pluginServer.urls.get(plugin.name);
-
+  let pluginServer;
   try {
+    const bridgeRepository = await prepareBridgeRepository(bridgeDirectory, token);
+    const includesPluginSources = operation !== "uninstall";
+    const publishedSources = options.publishedSources ?? new Map();
+    const servedPlugins = [
+      { name: BRIDGE_NAME },
+      ...(includesPluginSources ? plugins.filter(plugin => !publishedSources.has(plugin.name)) : [])
+    ];
+    const servedRepositories = new Map(includesPluginSources ? repositories : []);
+    servedRepositories.set(BRIDGE_NAME, bridgeRepository);
+    pluginServer = await createPluginServer(servedPlugins, servedRepositories, { ...options, bridgeToken: token });
+    const sourceFor = plugin => publishedSources.get(plugin.name) ?? pluginServer.urls.get(plugin.name);
     const bridgeSource = pluginServer.urls.get(BRIDGE_NAME);
     await verifyPhoneCanReach(options.target, bridgeSource);
     await controller.waitUntilReady({ wait: options.waitForRevenge });
@@ -274,7 +274,9 @@ export async function manageRevengePlugins(operation, plugins, repositories, opt
 
     if (options.restart) await controller.restartApp();
   } finally {
-    await new Promise(resolveClose => pluginServer.server.close(resolveClose));
+    if (pluginServer) {
+      await new Promise(resolveClose => pluginServer.server.close(resolveClose));
+    }
     await rm(bridgeDirectory, { recursive: true, force: true });
   }
 }

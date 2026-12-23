@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { access, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import test from "node:test";
 
 import {
@@ -125,6 +125,89 @@ test("updates Vencord files without deleting repository metadata", async () => {
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("refuses an incomplete plugin source without gutting the installed copy", async () => {
+  const root = await mkdtemp(resolve(tmpdir(), "vencord-copy-guard-"));
+  const source = resolve(root, "source");
+  const destination = resolve(root, "destination");
+  await Promise.all([
+    mkdir(resolve(source, "common"), { recursive: true }),
+    mkdir(resolve(destination, ".git"), { recursive: true }),
+    mkdir(resolve(destination, "common"), { recursive: true })
+  ]);
+  await Promise.all([
+    writeFile(resolve(source, "index.ts"), "candidate-without-vencord-dir"),
+    writeFile(resolve(destination, "index.ts"), "installed"),
+    writeFile(resolve(destination, "common", "shared.ts"), "installed-common"),
+    writeFile(resolve(destination, ".git", "config"), "preserve")
+  ]);
+
+  try {
+    await assert.rejects(copyPluginSource(source, destination), /missing its vencord directory/);
+    assert.equal(await readFile(resolve(destination, "index.ts"), "utf8"), "installed");
+    assert.equal(await readFile(resolve(destination, "common", "shared.ts"), "utf8"), "installed-common");
+    assert.equal(await readFile(resolve(destination, ".git", "config"), "utf8"), "preserve");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a broken replacement keeps the pruned and renamed installed copies", async () => {
+  const root = await mkdtemp(resolve(tmpdir(), "vencord-preflight-"));
+  const repository = resolve(root, "repository");
+  const installed = ["alpha", "alpha-old"].map(name =>
+    resolve(root, "workspace", "src", "userplugins", name, "index.ts"));
+  await mkdir(resolve(repository, "common"), { recursive: true });
+  await mkdir(resolve(repository, "index.ts"));
+  await writeFile(resolve(repository, "vencord"), "a file, not a directory");
+  for (const file of installed) {
+    await mkdir(dirname(file), { recursive: true });
+    await writeFile(file, "installed");
+  }
+  const plugin = { name: "Alpha", directory: "alpha", renamedFrom: [{ name: "Old", directory: "alpha-old" }] };
+  const build = () => buildVencordPlugins(resolve(root, "workspace"), "reinstall", [plugin], new Map([["Alpha", repository]]), {
+    managedDirectories: ["alpha", "alpha-old"],
+    run: async () => ""
+  });
+
+  try {
+    await assert.rejects(build, /missing its entry file/);
+    await rm(resolve(repository, "index.ts"), { recursive: true });
+    await writeFile(resolve(repository, "index.ts"), "export default {};");
+    await assert.rejects(build, /missing its vencord directory/);
+    for (const file of installed) assert.equal(await readFile(file, "utf8"), "installed");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("concurrent remote Vencord settings updates preserve every update", async () => {
+  let stored = JSON.stringify({ plugins: {} });
+  const run = async (_command, args) => {
+    const remote = args[1];
+    if (remote === 'printf %s "$HOME"') return "/home/test";
+    if (remote.includes("base64 -d")) {
+      const encoded = remote.match(/printf %s '([^']+)'/)?.[1];
+      stored = Buffer.from(encoded, "base64").toString("utf8");
+      return "";
+    }
+    if (remote.includes("cat ")) {
+      const snapshot = stored;
+      await new Promise(resolveDelay => setTimeout(resolveDelay, 10));
+      return snapshot;
+    }
+    return "";
+  };
+
+  await Promise.all([
+    configureVencordPlugins(["ssh-host"], [{ name: "Alpha" }], "enable", { run }),
+    configureVencordPlugins(["ssh-host"], [{ name: "Beta" }], "enable", { run })
+  ]);
+  assert.deepEqual(JSON.parse(stored).plugins, {
+    Alpha: { enabled: true },
+    Beta: { enabled: true }
+  });
 });
 
 test("programmatically uninstalls selected Vencord plugin source", async () => {
